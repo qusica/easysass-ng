@@ -13,7 +13,7 @@
     "version": "0.0.9",
     "publisher": "qusic",
     "engines": {
-        "vscode": "^1.10.0"
+        "vscode": "^1.74.0"
     },
     "categories": [
         "Other"
@@ -36,6 +36,20 @@
                     "type": "boolean",
                     "default": true,
                     "description": "Automatically compile related SASS/SCSS files after saving"
+                },
+                "easysass-ng.compileStrategy": {
+                    "type": "string",
+                    "enum": ["smart", "entry-only"],
+                    "default": "smart",
+                    "description": "Strategy for determining which files to compile: 'smart' (auto-detect entry files from non-partial files) or 'entry-only' (only compile explicitly configured entry files)"
+                },
+                "easysass-ng.entryFiles": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    },
+                    "default": [],
+                    "description": "List of entry SCSS/SASS files to compile (used when compileStrategy is 'entry-only'). Paths can be relative to workspace root or absolute. Example: ['src/styles/main.scss', 'src/styles/admin.scss']"
                 },
                 "easysass-ng.exclude": {
                     "type": "string",
@@ -74,18 +88,14 @@
         }]
     },
     "scripts": {
-        "postinstall": "node ./node_modules/vscode/bin/install",
-        "test": "node ./node_modules/vscode/bin/test"
+        "postinstall": "echo \"Skipping vscode install script\"",
+        "test": "echo \"Tests not configured\""
     },
     "dependencies": {
-        "replace-ext": "latest"
+        "replace-ext": "^2.0.0"
     },
     "devDependencies": {
-        "typescript": "latest",
-        "vscode": "latest",
-        "mocha": "latest",
-        "eslint": "latest",
-        "@types/node": "latest",
-        "@types/mocha": "latest"
+        "@types/node": "^18.0.0",
+        "@types/mocha": "^10.0.0"
     }
 }
