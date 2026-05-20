@@ -3,15 +3,18 @@ const fs = require('fs');
 const replaceExt = require('replace-ext');
 const compileSass = require('./lib/sass.node.spk.js');
 const pathModule = require('path');
-const readline = require('readline');
 
 const CompileSassExtension = function() {
 
     // Private fields ---------------------------------------------------------
 
     // Constructor ------------------------------------------------------------
-    const getConfiguration = ()=> vscode.workspace.getConfiguration('easysass-ng');
+    const getConfiguration = () => vscode.workspace.getConfiguration('easysass-ng');
     const outputChannel = vscode.window.createOutputChannel("EasySassNg");
+    
+    // Cache for sass files to avoid repeated filesystem scans
+    let sassFilesCache = null;
+    let cacheValid = false;
 
     // Private functions ------------------------------------------------------
 
@@ -48,21 +51,21 @@ const CompileSassExtension = function() {
     // relative path, current workspace folder is used as root.
     function generateTargetPath(path) {
 
-        var configuration = getConfiguration();
+        const configuration = getConfiguration();
 
-        var targetDir = pathModule.dirname(path);
-        var filename = pathModule.basename(path);
+        let targetDir = pathModule.dirname(path);
+        const filename = pathModule.basename(path);
         if (configuration.targetDir != undefined && configuration.targetDir.length > 0) {
 
             if (pathModule.isAbsolute(configuration.targetDir)) {
                 targetDir = configuration.targetDir;
             } else {
-                var folder = vscode.workspace.rootPath;
-                if (folder == undefined) {
-                    throw "Path specified in easysass.targetDir is relative, but there is no open folder in VS Code!";
+                const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
+                if (!workspaceFolder) {
+                    throw new Error("Path specified in easysass.targetDir is relative, but there is no open folder in VS Code!");
                 }
 
-                targetDir = pathModule.join(folder, configuration.targetDir);
+                targetDir = pathModule.join(workspaceFolder.uri.fsPath, configuration.targetDir);
             }
         }
 
@@ -74,22 +77,22 @@ const CompileSassExtension = function() {
 
     // Compiles single scss/sass file.
     function compileFile(path) {
-        var configuration = getConfiguration();
+        const configuration = getConfiguration();
 
-        var outputPathData = generateTargetPath(path);
+        const outputPathData = generateTargetPath(path);
 
         // Iterate through formats from configuration
 
         if (configuration.formats.length == 0) {
-            throw "No formats are specified. Define easysass.formats setting (or remove to use defaults)";
+            throw new Error("No formats are specified. Define easysass.formats setting (or remove to use defaults)");
         }
 
-        for (var i = 0; i < configuration.formats.length; i++) {
+        for (let i = 0; i < configuration.formats.length; i++) {
 
-            var format = configuration.formats[i];
+            const format = configuration.formats[i];
         
             // Evaluate style for sass generator
-            var style;
+            let style;
             switch (format.format) {
                 case "nested":
                     style = compileSass.Sass.style.nested;
@@ -104,25 +107,19 @@ const CompileSassExtension = function() {
                     style = compileSass.Sass.style.compressed;
                     break;
                 default:
-                    throw "Invalid format specified for easysass.formats[" + i + "]. Look at setting's hint for available formats.";
+                    throw new Error(`Invalid format specified for easysass.formats[${i}]. Look at setting's hint for available formats.`);
             }
 
             // Check target extension
             if (format.extension == undefined || format.extension.length == 0)
-                throw "No extension specified for easysass.formats[" + i + "].";
+                throw new Error(`No extension specified for easysass.formats[${i}].`);
 
-            var targetPath = pathModule.join(outputPathData.targetDir, replaceExt(outputPathData.filename, format.extension));
+            const targetPath = pathModule.join(outputPathData.targetDir, replaceExt(outputPathData.filename, format.extension));
 
-            // Using closure to properly pass local variables to callback
-            (function(path_, targetPath_, style_) {
-
-                // Run the compilation process
-                compileSass(path_, { style: style_ }, function(result) {
-                                        
-                    handleResult(targetPath_, result);
-                });
-
-            })(path, targetPath, style);
+            // Run the compilation process
+            compileSass(path, { style: style }, function(result) {
+                handleResult(targetPath, result);
+            });
         }        
     }
 
@@ -139,39 +136,84 @@ const CompileSassExtension = function() {
     }
     // Checks, if the file matches the exclude regular expression
     function checkExclude(filename) {
-        var configuration = getConfiguration();
+        const configuration = getConfiguration();
         return configuration.excludeRegex.length > 0 && new RegExp(configuration.excludeRegex).test(filename);
     }
-    const importRegexp = new RegExp(`@import\\s+(['"])(.+?)\\1`, 'g');
+    
+    // Updated regex to support @import, @use, and @forward directives
+    const importRegexp = new RegExp(`@(?:import|use|forward)\\s+(['"])(.+?)\\1`, 'g');
+    
+    /**
+     * Resolves a Sass import path considering partial files (_prefix.scss)
+     * @param {string} currentDir - Directory of the importing file
+     * @param {string} importPath - The path from the import statement
+     * @returns {string|null} - Resolved absolute path or null if not found
+     */
+    function resolveSassImportPath(currentDir, importPath) {
+        // Extensions to try
+        const extensions = ['', '.scss', '.sass', '.css'];
+        // Prefixes to try (for partial files)
+        const prefixes = ['', '_'];
+        
+        for (const ext of extensions) {
+            for (const prefix of prefixes) {
+                const testPath = pathModule.resolve(currentDir, `${prefix}${importPath}${ext}`);
+                try {
+                    if (fs.existsSync(testPath) && fs.statSync(testPath).isFile()) {
+                        return testPath;
+                    }
+                } catch (e) {
+                    // Ignore errors and continue trying other combinations
+                }
+            }
+        }
+        return null;
+    }
+    
     async function getRelatedFiles(filepath) {
         const files = await findAllSassFiles();
         const results = [];
+        const processedFiles = new Set();
+        
         for (const file of files) {
-            if(filepath.startsWith(file.fsPath)){
+            if (filepath.startsWith(file.fsPath)) {
                 continue;
             }
-            //使用按行读取的方式，逐行匹配import语句
-            const rl = readline.createInterface({
-                input: fs.createReadStream(file.fsPath)
-            });
+            
+            if (processedFiles.has(file.fsPath)) {
+                continue;
+            }
+            processedFiles.add(file.fsPath);
+            
+            // Read file content once instead of line-by-line streaming
+            let content;
+            try {
+                content = fs.readFileSync(file.fsPath, 'utf8');
+            } catch (e) {
+                // Skip files that can't be read
+                continue;
+            }
+            
             const currentDir = pathModule.dirname(file.fsPath);
-            rl.on('line', (line) => {
-                let result = null;
-                importRegexp.lastIndex = 0;
-                while (result = importRegexp.exec(line)) {
-                    //把import中的路径解析成绝对路径
-                    const absPath = pathModule.resolve(currentDir, result[2]);
-                    //匹配到了就不需要再继续读取文件了
-                    if( filepath.startsWith(absPath)){
-                        results.push(file);
-                        rl.close();
-                        break;
-                    }
+            let match;
+            
+            // Reset regex lastIndex
+            importRegexp.lastIndex = 0;
+            
+            while ((match = importRegexp.exec(content)) !== null) {
+                const importPath = match[2];
+                // Skip URL imports and other non-file imports
+                if (importPath.startsWith('http://') || importPath.startsWith('https://') || importPath.startsWith('data:')) {
+                    continue;
                 }
-            })
-            await new Promise((resolve) =>{
-                rl.on('close',resolve)
-            });
+                
+                const absPath = resolveSassImportPath(currentDir, importPath);
+                
+                if (absPath && filepath.startsWith(absPath)) {
+                    results.push(file);
+                    break; // Found a match, no need to continue searching this file
+                }
+            }
         }
         return results;
     }
@@ -200,7 +242,7 @@ const CompileSassExtension = function() {
         }
         const checkExclude = useExcludeMatcher();
         try {
-            for (var i = 0; i < files.length; i++) {
+            for (let i = 0; i < files.length; i++) {
                 if (checkExclude(files[i])) {
                     outputChannel.appendLine("File " + pathModule.basename(files[i].fsPath) + " is excluded from building to CSS. Check easysass.excludeRegex setting.");
                     continue;
@@ -209,7 +251,7 @@ const CompileSassExtension = function() {
             }
         }
         catch (e) {
-            vscode.window.showErrorMessage('EasySass: could not generate CSS file: ' + e);
+            vscode.window.showErrorMessage('EasySass: could not generate CSS file: ' + e.message);
         }  
     }
 
@@ -252,7 +294,7 @@ const CompileSassExtension = function() {
                 }
             }
             catch (e) {
-                vscode.window.showErrorMessage('EasySass: could not generate CSS file: ' + e);
+                vscode.window.showErrorMessage('EasySass: could not generate CSS file: ' + e.message);
                 outputChannel.appendLine('EasySass: could not generate CSS file: ' + e.message);
                 outputChannel.appendLine(e.stack);
             }
@@ -267,11 +309,11 @@ const CompileSassExtension = function() {
 
 function activate(context) {
 
-    var extension = CompileSassExtension();
+    const extension = CompileSassExtension();
 
     vscode.workspace.onDidSaveTextDocument(function(document) { extension.OnSave(document) });
 
-    var disposable = vscode.commands.registerCommand('easysass-ng.compileAll', function() {
+    const disposable = vscode.commands.registerCommand('easysass-ng.compileAll', function() {
         extension.CompileAll();
     });
 
